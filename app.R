@@ -1109,18 +1109,32 @@ server <- function(input, output, session) {
     # Check what fraction match known Ensembl patterns
     ens_pattern <- "^ENS[A-Z]*G\\d+"
     fb_pattern  <- "^FBgn\\d+"
+    # FlyBase annotation IDs (CG = protein-coding, CR = non-coding), optionally
+    # with the NCBI RefSeq locus_tag prefix "Dmel_" (stripped at load time).
+    cg_pattern  <- "^(Dmel_)?C[GR]\\d+$"
     
     frac_ens <- mean(grepl(ens_pattern, ids))
     frac_fb  <- mean(grepl(fb_pattern, ids))
+    frac_cg  <- mean(grepl(cg_pattern, ids))
     
     if (frac_ens > 0.5) {
       return(list(orgdb = "ENSEMBL", biomart = "ensembl_gene_id"))
     } else if (frac_fb > 0.5) {
       return(list(orgdb = "FLYBASE", biomart = "flybase_gene_id"))
+    } else if (frac_cg > 0.9) {
+      # High threshold on purpose: after symbol conversion, unnamed fly genes
+      # keep their CG/CR number as their symbol, so a symbol-keyed table can
+      # be a large minority CG/CR. Raw annotation-ID tables are ~100%.
+      return(list(orgdb = "FLYBASECG", biomart = "flybasecgid_gene"))
     } else {
       return(list(orgdb = "SYMBOL", biomart = "external_gene_name"))
     }
   }
+  
+  # Strip the NCBI RefSeq "Dmel_" locus_tag prefix from FlyBase annotation IDs
+  # (Dmel_CG17636 -> CG17636) so they match the FLYBASECG keytype in org.Dm.eg.db.
+  # Only touches IDs of that exact shape; everything else passes through.
+  strip_species_prefix <- function(x) sub("^Dmel_(?=C[GR]\\d+$)", "", x, perl = TRUE)
   
   # Expose whether the uploaded file is a plain count table (not an RDS)
   # Used by the conditionalPanel to show/hide the gene length file input
@@ -1145,6 +1159,7 @@ server <- function(input, output, session) {
       colnames(tbl)[2] <- "Length"
     }
     tbl <- tbl[, c("GeneID", "Length")]
+    tbl$GeneID <- strip_species_prefix(tbl$GeneID)
     tbl$Length <- as.numeric(tbl$Length)
     validate(need(nrow(tbl) > 0, "Gene length file appears to be empty."))
     tbl
@@ -1166,6 +1181,8 @@ server <- function(input, output, session) {
         need(!is.null(obj$counts),      "RDS file does not contain a $counts matrix."),
         need(!is.null(obj$annotation),  "RDS file does not contain an $annotation data frame.")
       )
+      rownames(obj$counts)   <- strip_species_prefix(rownames(obj$counts))
+      obj$annotation$GeneID  <- strip_species_prefix(obj$annotation$GeneID)
       obj$length_source <- "featureCounts annotation"
       return(obj)
     }
@@ -1203,7 +1220,7 @@ server <- function(input, output, session) {
                         "transcript_id", "transcript_biotype")
     
     # Use the first column as gene IDs regardless of its name
-    gene_ids <- raw[[1]]
+    gene_ids <- strip_species_prefix(as.character(raw[[1]]))
     
     # Classify remaining columns as annotation (character/non-numeric) or count (numeric)
     remaining <- raw[, -1, drop = FALSE]
@@ -1377,7 +1394,10 @@ server <- function(input, output, session) {
   # that matches the most IDs (optionally ignoring version suffixes) and
   # return lengths aligned to gene_ids, plus which key was used.
   match_length_tables <- function(gene_ids, tables) {
-    key_funs <- list(exact = identity, unversioned = strip_id_version)
+    # 'unprefixed' lets an NCBI GTF (gene_id "Dmel_CG17636") match the
+    # prefix-stripped count-table IDs.
+    key_funs <- list(exact = identity, unversioned = strip_id_version,
+                     unprefixed = function(x) strip_id_version(strip_species_prefix(x)))
     best <- list(n = 0, lengths = rep(NA_real_, length(gene_ids)), key = NA_character_)
     for (tbl_name in names(tables)) {
       tbl <- tables[[tbl_name]]
@@ -1387,7 +1407,10 @@ server <- function(input, output, session) {
         n   <- sum(!is.na(idx))
         if (n > best$n) {
           best <- list(n = n, lengths = as.numeric(tbl$Length[idx]),
-                       key = if (kf == "exact") tbl_name else paste0(tbl_name, ", ignoring version suffixes"))
+                       key = switch(kf,
+                                    exact       = tbl_name,
+                                    unversioned = paste0(tbl_name, ", ignoring version suffixes"),
+                                    unprefixed  = paste0(tbl_name, ", ignoring Dmel_ prefix")))
         }
       }
     }
@@ -2083,7 +2106,9 @@ server <- function(input, output, session) {
     id_type <- detect_gene_id_type(gene_ids)
     
     if (id_type$orgdb != "SYMBOL") {
-      id_label <- id_type$orgdb  # "ENSEMBL" or "FLYBASE"
+      id_label <- switch(id_type$orgdb,
+                         FLYBASECG = "FlyBase CG/CR",
+                         id_type$orgdb)  # "ENSEMBL" or "FLYBASE"
       tagList(
         checkboxInput("convertToSymbol",
                       paste0("Convert ", id_label, " IDs to gene symbols?"),
@@ -2174,6 +2199,16 @@ server <- function(input, output, session) {
             keytype = from_type,
             multiVals = "first"
           )
+        }
+        
+        # FlyBase annotation IDs: keep the CG/CR ID where no symbol maps
+        # (mostly non-coding CR genes) rather than dropping the gene.
+        if (from_type == "FLYBASECG") {
+          no_sym <- is.na(gene_symbols)
+          gene_symbols[no_sym] <- rownames(dds)[no_sym]
+          if (any(no_sym)) {
+            appendLog(paste0("Kept ", sum(no_sym), " CG/CR IDs with no symbol mapping as-is."))
+          }
         }
         
         # Drop any rows with NA gene symbols
