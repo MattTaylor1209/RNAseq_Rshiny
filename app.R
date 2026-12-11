@@ -260,7 +260,17 @@ ui <- fluidPage(
                    numericInput("manualGroupN", "Number of replicates (n):", value = 3, min = 1, step = 1),
                    actionButton("addGroupBtn", "Add group", icon = icon("plus")),
                    br(), br(),
-                   tableOutput("manualGroupsTable"),
+                   # Long count-column names (e.g. CLN3MB1-head-1_S29_R1_clean) overflowed
+                   # the sidebar: wrap anywhere, shrink text, and scroll as a last resort.
+                   tags$style(HTML("
+                     #manualGroupsTable table { width: 100%; table-layout: fixed; font-size: 0.85em; }
+                     #manualGroupsTable th, #manualGroupsTable td {
+                       overflow-wrap: anywhere; word-break: break-word; vertical-align: top;
+                     }
+                     #manualGroupsTable th:nth-child(2), #manualGroupsTable td:nth-child(2) { width: 2.5em; }
+                   ")),
+                   div(style = "overflow-x: auto; max-width: 100%;",
+                       tableOutput("manualGroupsTable")),
                    fluidRow(
                      column(6, actionButton("clearGroupsBtn", "Clear all", icon = icon("trash"))),
                      column(6, actionButton("confirmGroupsBtn", "Confirm groups", icon = icon("check"),
@@ -1650,8 +1660,12 @@ server <- function(input, output, session) {
     mg <- manualGroups()
     if (nrow(mg) == 0) return(NULL)
     # Show preview of sample names
+    # One entry per line (<br>) so each column name gets its own row in the cell.
+    # Text is HTML-escaped because sanitize.text.function = identity below.
+    esc <- htmltools::htmlEscape
+    mg$Group <- esc(mg$Group)
     mg$`Sample names` <- vapply(seq_len(nrow(mg)), function(i) {
-      paste0(mg$Group[i], seq_len(mg$n[i]), collapse = ", ")
+      paste0(mg$Group[i], seq_len(mg$n[i]), collapse = "<br>")
     }, character(1))
     # Which count columns (in the current Count Columns order) each group receives
     cols <- tryCatch(ordered_col_labels(), error = function(e) NULL)
@@ -1661,11 +1675,11 @@ server <- function(input, output, session) {
       mg$`Count columns` <- vapply(seq_len(nrow(mg)), function(i) {
         idx <- starts[i]:ends[i]
         idx <- idx[idx <= length(cols)]
-        if (length(idx) == 0) "(none left)" else paste(cols[idx], collapse = ", ")
+        if (length(idx) == 0) "(none left)" else paste(esc(cols[idx]), collapse = "<br>")
       }, character(1))
     }
     mg
-  })
+  }, sanitize.text.function = identity, digits = 0)
   
   output$manualSampleCountMsg <- renderUI({
     mg <- manualGroups()
